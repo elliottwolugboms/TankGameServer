@@ -95,6 +95,13 @@ const FIRE_COOLDOWN = 0.5;
 
 const ENEMY_MAX_HP = 100;
 const ENEMY_RADIUS = 22;
+
+// Player bullets use this larger radius against enemies. Enemy positions
+// come from the host over the network, so they are always a little behind
+// what the players see. A bigger radius makes up for that delay.
+// Lower it (for example to 45) if hits feel too forgiving.
+const ENEMY_HIT_RADIUS = 60;
+
 const ENEMY_RESPAWN_DELAY = 2.0;
 
 const ENEMY_IDS = [
@@ -1502,7 +1509,7 @@ function step(room) {
                 bullet.y
             );
 
-            if (enemyDistance <= ENEMY_RADIUS) {
+            if (enemyDistance <= ENEMY_HIT_RADIUS) {
 
                 const oldHP = enemy.hp;
 
@@ -1517,6 +1524,15 @@ function step(room) {
                 bullet.owner.dmgDealt += actualDamage;
 
                 healthChanged = true;
+
+                console.log(
+                    "PLAYER HIT ENEMY:",
+                    enemy.id,
+                    "distance:",
+                    Math.round(enemyDistance),
+                    "hp:",
+                    enemy.hp
+                );
 
                 return false;
             }
