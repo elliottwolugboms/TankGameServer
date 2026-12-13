@@ -1,4 +1,5 @@
 const { WebSocketServer } = require("ws");
+const { performance } = require("perf_hooks");
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
@@ -80,6 +81,27 @@ const TURN_SPEED = 10;
 
 const MAX_HP = 100;
 
+// Seconds a destroyed player tank waits before coming back.
+const RESPAWN_DELAY = 3.0;
+
+// ======================================================
+// MATCH RULES
+// ======================================================
+
+// The server owns the clock. The player with the most kills when it
+// reaches zero wins (ties are broken in pickWinner).
+const ROUND_TIME = 180;
+
+// Set to false if off-road areas should NOT stop bullets.
+const BULLETS_BLOCKED_BY_WALLS = true;
+
+// ======================================================
+// NETWORK LIMITS
+// ======================================================
+
+const MAX_MESSAGE_BYTES = 64 * 1024;
+const HEARTBEAT_MS = 30000;
+
 // ======================================================
 // PLAYER BULLETS
 // ======================================================
@@ -94,7 +116,6 @@ const FIRE_COOLDOWN = 0.5;
 // ======================================================
 
 const ENEMY_MAX_HP = 100;
-const ENEMY_RADIUS = 22;
 
 // Player bullets use this larger radius against enemies. Enemy positions
 // come from the host over the network, so they are always a little behind
@@ -150,7 +171,7 @@ const SHIELD_MAX_HP = 50;
 const SHIELD_DURATION = 15.0;
 
 // ======================================================
-// GAME LOOP
+// GAME LOOP SETTINGS
 // ======================================================
 
 const TICK = 1 / 60;
@@ -267,6 +288,36 @@ function isRoadAt(worldX, worldY) {
     const bitOffset = bitIndex % 8;
 
     return (ROAD_BITS[byteIndex] & (1 << bitOffset)) !== 0;
+}
+
+// ======================================================
+// BULLET vs WALL CHECK
+// ======================================================
+
+// Walks along the bullet's path in half-cell steps so a fast bullet
+// cannot skip over a thin wall between two ticks.
+function segmentHitsWall(x1, y1, x2, y2) {
+
+    const distance = Math.hypot(x2 - x1, y2 - y1);
+
+    const steps = Math.max(
+        1,
+        Math.ceil(distance / (ROAD_CELL_SIZE * 0.5))
+    );
+
+    for (let i = 1; i <= steps; i++) {
+
+        const t = i / steps;
+
+        if (!isRoadAt(
+            x1 + (x2 - x1) * t,
+            y1 + (y2 - y1) * t
+        )) {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 // ======================================================
@@ -469,8 +520,12 @@ function makeTank(index, playerId) {
         shieldTimeLeft: 0,
 
         dmgDealt: 0,
+        kills: 0,
+        hits: 0,
         shots: 0,
         cooldown: 0,
+
+        respawnLeft: 0,
 
         x: spawn.x,
         y: spawn.y,
@@ -487,6 +542,32 @@ function makeTank(index, playerId) {
             fire: false
         }
     };
+}
+
+// ======================================================
+// RESPAWN PLAYER TANK
+// ======================================================
+
+function respawnTank(room, tank) {
+
+    const spawn = SPAWNS[room.tanks.indexOf(tank)];
+
+    tank.hp = MAX_HP;
+    tank.ammo = tank.maxAmmo;
+
+    tank.shieldHp = 0;
+    tank.shieldTimeLeft = 0;
+
+    tank.x = spawn.x;
+    tank.y = spawn.y;
+    tank.vx = 0;
+    tank.vy = 0;
+
+    tank.angle = spawn.angle;
+    tank.turretAngle = spawn.angle;
+
+    tank.cooldown = 0;
+    tank.respawnLeft = 0;
 }
 
 // ======================================================
@@ -918,6 +999,7 @@ function applyTankDamage(tank, damage) {
 // ENEMY DAMAGE
 // ======================================================
 
+// Returns true only when THIS hit destroyed the enemy (a kill).
 function damageEnemy(room, enemy, damage) {
 
     if (!enemy || !enemy.alive) {
@@ -946,9 +1028,11 @@ function damageEnemy(room, enemy, damage) {
         room.enemyBullets = room.enemyBullets.filter(
             bullet => bullet.enemyId !== enemy.id
         );
+
+        return true;
     }
 
-    return true;
+    return false;
 }
 
 // ======================================================
@@ -1006,6 +1090,8 @@ function createRoom(ws, playerId) {
         running: false,
         over: false,
 
+        timeLeft: ROUND_TIME,
+
         tick: 0
     };
 
@@ -1055,6 +1141,11 @@ function joinRoom(ws, playerId, roomCode) {
         return null;
     }
 
+    if (room.tanks.some(t => t.playerId === playerId)) {
+        sendError(ws, "Player ID already in use in this room.");
+        return null;
+    }
+
     const tank = makeTank(1, playerId);
     tank.ws = ws;
 
@@ -1067,6 +1158,7 @@ function joinRoom(ws, playerId, roomCode) {
     });
 
     room.running = true;
+    room.timeLeft = ROUND_TIME;
 
     broadcast(room, {
         type: "start",
@@ -1122,6 +1214,8 @@ function snapshot(room) {
 
         type: "state",
 
+        timeLeft: Math.ceil(room.timeLeft),
+
         tanks: room.tanks.map(tank => ({
 
             id: tank.playerId,
@@ -1137,7 +1231,10 @@ function snapshot(room) {
             ammo: tank.ammo,
 
             shieldHp: tank.shieldHp,
-            shieldTimeLeft: tank.shieldTimeLeft
+            shieldTimeLeft: tank.shieldTimeLeft,
+
+            kills: tank.kills,
+            hits: tank.hits
         })),
 
         enemies: Array.from(room.enemies.values()).map(enemy => ({
@@ -1173,6 +1270,35 @@ function snapshot(room) {
 }
 
 // ======================================================
+// PICK THE WINNER
+// ======================================================
+
+// Rules are checked in order. The first rule where the two players
+// differ decides the winner. Returns null for a perfect tie (draw).
+function pickWinner(room) {
+
+    const [a, b] = room.tanks;
+
+    const rules = [
+        tank => tank.kills,
+        tank => tank.hits,
+        tank => tank.dmgDealt,
+        tank => -tank.shots      // fewer shots fired wins
+    ];
+
+    for (const score of rules) {
+
+        const difference = score(a) - score(b);
+
+        if (difference !== 0) {
+            return difference > 0 ? a : b;
+        }
+    }
+
+    return null;
+}
+
+// ======================================================
 // END GAME
 // ======================================================
 
@@ -1185,15 +1311,21 @@ function finish(room, winner, decidedBy) {
 
     broadcast(room, {
         type: "end",
-        winner: winner.playerId,
-        decidedBy
+        winner: winner ? winner.playerId : "",
+        decidedBy,
+        scores: room.tanks.map(tank => ({
+            id: tank.playerId,
+            kills: tank.kills,
+            hits: tank.hits,
+            damage: tank.dmgDealt
+        }))
     });
 
     console.log(
         "Game ended:",
         room.roomCode,
         "Winner:",
-        winner.playerId,
+        winner ? winner.playerId : "none",
         "Reason:",
         decidedBy
     );
@@ -1201,47 +1333,6 @@ function finish(room, winner, decidedBy) {
     setTimeout(() => {
         rooms.delete(room.roomCode);
     }, 10000);
-}
-
-// ======================================================
-// CHECK PLAYER DEFEAT
-// ======================================================
-
-function checkDefeatedPlayers(room) {
-
-    if (room.over) {
-        return;
-    }
-
-    const [a, b] = room.tanks;
-
-    if (!a || !b) {
-        return;
-    }
-
-    const dead = room.tanks.filter(
-        tank => tank.hp <= 0
-    );
-
-    if (dead.length === 1) {
-
-        finish(
-            room,
-            dead[0] === a ? b : a,
-            "score"
-        );
-
-    } else if (dead.length === 2) {
-
-        const winner =
-            a.dmgDealt !== b.dmgDealt
-                ? (a.dmgDealt > b.dmgDealt ? a : b)
-                : (a.shots !== b.shots
-                    ? (a.shots < b.shots ? a : b)
-                    : a);
-
-        finish(room, winner, "tiebreak");
-    }
 }
 
 // ======================================================
@@ -1268,6 +1359,18 @@ function updateEnemyBullets(room) {
             bullet.x > MAP_RIGHT ||
             bullet.y < MAP_TOP ||
             bullet.y > MAP_BOTTOM
+        ) {
+            return false;
+        }
+
+        if (
+            BULLETS_BLOCKED_BY_WALLS &&
+            segmentHitsWall(
+                previousX,
+                previousY,
+                bullet.x,
+                bullet.y
+            )
         ) {
             return false;
         }
@@ -1330,6 +1433,9 @@ function step(room) {
     updateEnemyRespawns(room);
     updatePickups(room);
 
+    // The server owns the match clock.
+    room.timeLeft = Math.max(0, room.timeLeft - TICK);
+
     let shieldChanged = false;
 
     for (const tank of room.tanks) {
@@ -1349,11 +1455,39 @@ function step(room) {
         }
     }
 
+    let healthChanged = shieldChanged;
+
     // MOVE PLAYER TANKS
 
     for (const tank of room.tanks) {
 
+        // DEAD TANK: count down, then respawn.
         if (tank.hp <= 0) {
+
+            // First tick of being dead: start the countdown.
+            if (tank.respawnLeft <= 0) {
+
+                tank.respawnLeft = RESPAWN_DELAY;
+                tank.vx = 0;
+                tank.vy = 0;
+
+                tank.input = {
+                    moveX: 0,
+                    moveY: 0,
+                    fire: false
+                };
+            }
+
+            tank.respawnLeft -= TICK;
+
+            if (tank.respawnLeft <= 0) {
+
+                respawnTank(room, tank);
+
+                // Makes the server broadcast right away.
+                healthChanged = true;
+            }
+
             continue;
         }
 
@@ -1470,8 +1604,6 @@ function step(room) {
 
     // PLAYER BULLETS
 
-    let healthChanged = shieldChanged;
-
     room.bullets = room.bullets.filter(bullet => {
 
         const previousX = bullet.x;
@@ -1488,6 +1620,18 @@ function step(room) {
             bullet.x > MAP_RIGHT ||
             bullet.y < MAP_TOP ||
             bullet.y > MAP_BOTTOM
+        ) {
+            return false;
+        }
+
+        if (
+            BULLETS_BLOCKED_BY_WALLS &&
+            segmentHitsWall(
+                previousX,
+                previousY,
+                bullet.x,
+                bullet.y
+            )
         ) {
             return false;
         }
@@ -1513,15 +1657,18 @@ function step(room) {
 
                 const oldHP = enemy.hp;
 
-                damageEnemy(
+                const killed = damageEnemy(
                     room,
                     enemy,
                     BULLET_DMG
                 );
 
-                const actualDamage = oldHP - enemy.hp;
+                bullet.owner.dmgDealt += oldHP - enemy.hp;
+                bullet.owner.hits++;
 
-                bullet.owner.dmgDealt += actualDamage;
+                if (killed) {
+                    bullet.owner.kills++;
+                }
 
                 healthChanged = true;
 
@@ -1531,7 +1678,8 @@ function step(room) {
                     "distance:",
                     Math.round(enemyDistance),
                     "hp:",
-                    enemy.hp
+                    enemy.hp,
+                    killed ? "(KILL)" : ""
                 );
 
                 return false;
@@ -1542,6 +1690,7 @@ function step(room) {
 
         const target = bullet.owner === a ? b : a;
 
+        // Bullets pass through a tank that is waiting to respawn.
         if (target.hp <= 0) {
             return true;
         }
@@ -1563,6 +1712,11 @@ function step(room) {
             );
 
             bullet.owner.dmgDealt += result.totalDamage;
+            bullet.owner.hits++;
+
+            if (target.hp <= 0) {
+                bullet.owner.kills++;
+            }
 
             healthChanged = true;
 
@@ -1582,14 +1736,25 @@ function step(room) {
         broadcast(room, snapshot(room));
     }
 
-    checkDefeatedPlayers(room);
+    // TIME IS UP: the player with the most kills wins.
+
+    if (!room.over && room.timeLeft <= 0) {
+
+        const winner = pickWinner(room);
+
+        finish(
+            room,
+            winner,
+            winner ? "time" : "draw"
+        );
+    }
 }
 
 // ======================================================
-// GAME LOOP
+// GAME LOOP (fixed 60 ticks per second)
 // ======================================================
 
-setInterval(() => {
+function runTick() {
 
     for (const room of rooms.values()) {
 
@@ -1605,20 +1770,69 @@ setInterval(() => {
             broadcast(room, snapshot(room));
         }
     }
+}
 
-}, TICK * 1000);
+let lastTime = performance.now();
+let accumulator = 0;
+
+setInterval(() => {
+
+    const now = performance.now();
+
+    accumulator += (now - lastTime) / 1000;
+    lastTime = now;
+
+    // Avoid a huge catch-up burst after a stall.
+    accumulator = Math.min(accumulator, 0.25);
+
+    while (accumulator >= TICK) {
+        runTick();
+        accumulator -= TICK;
+    }
+
+}, 4);
 
 // ======================================================
 // WEBSOCKET SERVER
 // ======================================================
 
 const wss = new WebSocketServer({
-    port: PORT
+    port: PORT,
+    maxPayload: MAX_MESSAGE_BYTES
 });
+
+// Drop connections that stopped answering (e.g. phone lost signal).
+const heartbeat = setInterval(() => {
+
+    for (const client of wss.clients) {
+
+        if (client.readyState !== 1) {
+            continue;
+        }
+
+        if (client.isAlive === false) {
+            // Triggers the normal "close" handler (forfeit).
+            client.terminate();
+            continue;
+        }
+
+        client.isAlive = false;
+        client.ping();
+    }
+
+}, HEARTBEAT_MS);
+
+wss.on("close", () => clearInterval(heartbeat));
 
 wss.on("connection", ws => {
 
     console.log("New player connected.");
+
+    ws.isAlive = true;
+
+    ws.on("pong", () => {
+        ws.isAlive = true;
+    });
 
     let tank = null;
     let room = null;
@@ -1630,6 +1844,12 @@ wss.on("connection", ws => {
         try {
             message = JSON.parse(raw.toString());
         } catch {
+            sendError(ws, "Invalid message format.");
+            return;
+        }
+
+        // JSON.parse("null") succeeds, so check the result too.
+        if (!message || typeof message !== "object") {
             sendError(ws, "Invalid message format.");
             return;
         }
